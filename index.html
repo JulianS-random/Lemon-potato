@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Mad Drive — Single-File Build</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { background:#111; color:#fff; font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial; overflow: hidden; }
+    #game-container { position: relative; width: 100vw; height: 100vh; }
+    canvas { background: linear-gradient(to top, #222, #555); display: block; width: 100%; height: 100%; outline: none; }
+    .menu { position: absolute; top: 50%; left: 50%; transform: translate(-50%,-50%); background: rgba(0,0,0,.82);
+            padding: 28px; border-radius: 12px; text-align: center; z-index: 10; box-shadow: 0 0 18px #0ff; min-width: 320px; }
+    .menu h1,.menu h2{ color:#0ff; margin-bottom:16px; font-weight:700; }
+    button{ background:#0ff; color:#000; border:0; padding:10px 18px; margin:8px; border-radius:6px; font-size:1rem; cursor:pointer; transition:transform .08s;}
+    button:hover{ transform: scale(1.05); }
+    .hidden{ display:none !important; }
+    #loading-screen{ position:absolute; inset:0; background:#000; display:flex; flex-direction:column; align-items:center; justify-content:center; z-index:20; }
+    .spinner{ width:60px; height:60px; border:6px solid #333; border-top-color:#0ff; border-radius:50%; animation:spin 1s linear infinite; margin-bottom:14px; }
+    @keyframes spin{ to{ transform: rotate(360deg);} }
+    #level-grid{ display:grid; grid-template-columns:repeat(5,60px); gap:10px; justify-content:center; margin:16px auto 8px; }
+    #level-grid button{ width:60px; height:60px; border-radius:50%; font-weight:700; }
+    #achievements-list{ list-style:none; text-align:left; margin-top:10px; max-height:300px; overflow-y:auto; }
+    #hud{ position:absolute; top:10px; left:10px; z-index:5; font-size:12px; opacity:.7; background: rgba(0,0,0,.4); padding:6px 8px; border-radius:6px; }
+  </style>
+  <script src="https://cdn.jsdelivr.net/npm/matter-js@0.19.0/build/matter.min.js"></script>
+</head>
+<body>
+  <div id="game-container">
+    <canvas id="game-canvas" width="1280" height="720" tabindex="0"></canvas>
+
+    <div id="hud" class="hidden">
+      <div>Level: <span id="hud-level">1</span></div>
+      <div>Time: <span id="hud-time">0.0s</span></div>
+      <div>Flips: <span id="hud-flips">0</span></div>
+      <div>Best: <span id="hud-best">—</span></div>
+    </div>
+
+    <div id="main-menu" class="menu hidden">
+      <h1>Drive Remix</h1>
+      <button id="play-btn">Play</button>
+      <button id="level-select-btn">Level Select</button>
+      <button id="achievements-btn">Achievements</button>
+    </div>
+
+    <div id="pause-menu" class="menu hidden">
+      <h2>Paused</h2>
+      <button id="resume-btn">Resume</button>
+      <button id="restart-btn">Restart</button>
+      <button id="quit-btn">Quit</button>
+    </div>
+
+    <div id="level-select-menu" class="menu hidden">
+      <h2>Select Level</h2>
+      <div id="level-grid"></div>
+      <button id="back-to-main">Back</button>
+    </div>
+
+    <div id="achievements-menu" class="menu hidden">
+      <h2>Achievements</h2>
+      <ul id="achievements-list"></ul>
+      <button id="back-from-achievements">Back</button>
+    </div>
+
+    <div id="loading-screen">
+      <div class="spinner"></div>
+      <p>Loading...</p>
+    </div>
+  </div>
+
+  <script>
+  (() => {
+    const { Engine, Runner, Bodies, Composite, Constraint, Body, Events } = window.Matter;
+    const engine = Engine.create(); const world = engine.world; world.gravity.y = 1.2;
+    Composite.add(world, Bodies.rectangle(3000, 740, 10000, 60, { isStatic: true, label: "baseFloor" }));
+
+    class Car {
+      constructor(x, y) {
+        this.width = 120; this.height = 30; this.torque = 0.002; this.restitution = 0.2;
+        this.chassis = Bodies.rectangle(x, y, this.width, this.height, { density:0.002, friction:0.9, restitution:this.restitution, label:"carChassis" });
+        const whe = { friction:0.95, restitution:0.3, density:0.002 };
+        this.wheelFront = Bodies.circle(x+45, y+20, 20, whe); this.wheelBack = Bodies.circle(x-45, y+20, 20, whe);
+        const spr = { stiffness:0.45, damping:0.12, length:25 };
+        this.suspensionFront = Constraint.create({ bodyA:this.chassis, bodyB:this.wheelFront, pointA:{x:45,y:15}, ...spr });
+        this.suspensionBack  = Constraint.create({ bodyA:this.chassis, bodyB:this.wheelBack,  pointA:{x:-45,y:15}, ...spr });
+        Composite.add(world, [this.chassis, this.wheelFront, this.wheelBack, this.suspensionFront, this.suspensionBack]);
+        this.input = { left:false, right:false }; this.isFlipped = false; this._bindInput();
+      }
+      _bindInput(){
+        window.addEventListener("keydown", e => { if (e.key==="ArrowLeft"||e.key.toLowerCase()==="a") this.input.left = true;
+                                                  if (e.key==="ArrowRight"||e.key.toLowerCase()==="d") this.input.right = true; });
+        window.addEventListener("keyup",   e => { if (e.key==="ArrowLeft"||e.key.toLowerCase()==="a") this.input.left = false;
+                                                  if (e.key==="ArrowRight"||e.key.toLowerCase()==="d") this.input.right = false; });
+        const cv = document.getElementById("game-canvas");
+        ["keydown","keyup"].forEach(t => cv.addEventListener(t, e => {
+          const down = t==="keydown";
+          if (e.key==="ArrowLeft"||e.key.toLowerCase()==="a") this.input.left = down;
+          if (e.key==="ArrowRight"||e.key.toLowerCase()==="d") this.input.right = down;
+        }));
+      }
+      update(){ if (this.input.left) Body.applyTorque(this.wheelBack, -this.torque);
+                if (this.input.right) Body.applyTorque(this.wheelBack, this.torque);
+                const a = Math.abs(this.chassis.angle) % (Math.PI*2); this.isFlipped = a > Math.PI/2 && a < 3*Math.PI/2; }
+      get position(){ return this.chassis.position; }
+    }
+
+    const LEVELS = Array.from({ length: 100 }, (_, i) => makeLevel(i + 1));
+    function makeLevel(n){
+      const START_X=200, START_Y=400, BASE_FINISH=1200, EXTRA=120*(n-1), finishX=BASE_FINISH+EXTRA;
+      const hasRamp=n%2===1, hasHighPlat=n%3===0, hasGaps=n%4===0, hasBumps=n%5===0, hasStairs=n%6===0;
+      const rampAngle=-Math.min(0.12,0.02*n); const pieces=[]; pieces.push(flat(START_X+250,500,700)); let c=START_X+600;
+      if (hasRamp){ pieces.push(ramp(c+120, 520-Math.min(120,2*n), 320, rampAngle)); c+=360;} else { pieces.push(flat(c+160,520,360)); c+=360; }
+      if (hasHighPlat){ pieces.push(flat(c+200, 440-Math.min(160,2*n), 280)); c+=300; }
+      if (hasGaps){ pieces.push(flat(c+160,500,180)); c+=260; pieces.push(flat(c+160,500,220)); c+=240; }
+      else { pieces.push(flat(c+220,500,440)); c+=500; }
+      if (hasBumps){ for(let k=0;k<3;k++) pieces.push(bump(c+160+k*120, 520-10)); c+=500; }
+      if (hasStairs){ for(let s=0;s<5;s++) pieces.push(flat(c+120+s*90, 500-s*22, 90)); c+=90*5+140; }
+      pieces.push(flat(finishX-120,500,240)); return { startX:200, startY:400, finishX, pieces };
+    }
+    function flat(x,y,w,h=20){ return { kind:"flat", x,y,w,h }; }
+    function ramp(x,y,w,angle,h=20){ return { kind:"ramp", x,y,w,h,angle }; }
+    function bump(x,y){ return { kind:"flat", x,y,w:60,h:16 }; }
+
+    const SAVE_KEY = "driveRemixSave_v1";
+    const DEFAULT_SAVE = { progress:{unlocked:1}, achievements:{firstWin:false,level10:false,level50:false,level100:false,noFlip:false,speedster:false}, stats:{totalWins:0,bestTimes:{}} };
+    const Storage = { load(){ try{ const r=localStorage.getItem(SAVE_KEY); if(!r) return structuredClone(DEFAULT_SAVE);
+                                  return deepMerge(structuredClone(DEFAULT_SAVE), JSON.parse(r)); }catch{return structuredClone(DEFAULT_SAVE);} },
+                      save(s){ try{ localStorage.setItem(SAVE_KEY, JSON.stringify(s)); }catch{} } };
+    function deepMerge(base, add){ for(const k in add){ if(base[k] && typeof base[k]==="object" && !Array.isArray(base[k])) base[k]=deepMerge(base[k],add[k]); else base[k]=add[k]; } return base; }
+
+    class Achievements {
+      constructor(){ this.state = Storage.load(); this.run = null; }
+      onLevelStart(level){ this.run = { level, start: performance.now(), flips: 0 }; }
+      onFlip(){ if (this.run) this.run.flips += 1; }
+      onWin({level,timeMs,flips}){ const s=this.state, next=Math.min(100,(level||1)+1);
+        if(next>(s.progress.unlocked||1)) s.progress.unlocked=next;
+        s.stats.totalWins++; const pb=s.stats.bestTimes[level]; if(!pb||timeMs<pb) s.stats.bestTimes[level]=timeMs;
+        if(!s.achievements.firstWin) s.achievements.firstWin=true;
+        if(s.progress.unlocked>=10) s.achievements.level10=true;
+        if(s.progress.unlocked>=50) s.achievements.level50=true;
+        if(s.progress.unlocked>=100) s.achievements.level100=true;
+        if((flips||0)===0) s.achievements.noFlip=true;
+        if(timeMs<=12000) s.achievements.speedster=true;
+        Storage.save(s);
+      }
+      getList(){ const a=this.state.achievements; return [
+        (a.firstWin?"✅":"⬜️")+" First Finish",
+        (a.level10?"✅":"⬜️")+" Level 10",
+        (a.level50?"✅":"⬜️")+" Level 50",
+        (a.level100?"✅":"⬜️")+" Level 100",
+        (a.noFlip?"✅":"⬜️")+" Graceful Driver (no flip clear)",
+        (a.speedster?"✅":"⬜️")+" Speedster (sub-12s clear)"
+      ]; }
+      getUnlocked(){ return this.state.progress.unlocked||1; }
+      bestFor(level){ const ms=this.state.stats.bestTimes[level]; return ms ? (ms/1000).toFixed(2)+"s" : "—"; }
+    }
+
+    class GameEngine {
+      constructor(canvas){ this.canvas=canvas; this.ctx=canvas.getContext("2d"); this.width=canvas.width; this.height=canvas.height;
+        this.cameraX=0; this.paused=false; this.levelStart=0; this.flipCount=0; this.prevFlipped=false; this.currentLevelIndex=1; this.onWin=null; this.onFlip=null;
+        this.car = new Car(200,400); this.runner = Runner.create(); Runner.run(this.runner, engine);
+        this.loop=this.loop.bind(this); requestAnimationFrame(this.loop); }
+      beginLevel(i){ this.levelStart=performance.now(); this.flipCount=0; this.prevFlipped=false; this.currentLevelIndex=i; }
+      pauseGame(){ this.paused=true; } resumeGame(){ this.paused=false; }
+      loop(){ if(!this.paused){ Engine.update(engine,1000/60); this.car.update();
+        const f=this.car.isFlipped; if(f&&!this.prevFlipped){ this.flipCount++; if(typeof this.onFlip==="function") this.onFlip(); } this.prevFlipped=f; this.render(); }
+        requestAnimationFrame(this.loop); }
+      render(){ const ctx=this.ctx,w=this.width,h=this.height; this.cameraX=this.car.position.x - w/2;
+        ctx.clearRect(0,0,w,h); const g=ctx.createLinearGradient(0,h,0,0); g.addColorStop(0,"#222"); g.addColorStop(1,"#555"); ctx.fillStyle=g; ctx.fillRect(0,0,w,h);
+        const bodies=Composite.allBodies(engine.world); for(const b of bodies){ ctx.save(); ctx.translate(b.position.x - this.cameraX, b.position.y); ctx.rotate(b.angle);
+          if(b.label==="finish"){ ctx.strokeStyle="#0ff"; ctx.lineWidth=3; pathBody(ctx,b); ctx.stroke(); ctx.restore(); continue; }
+          if(b.circleRadius){ ctx.fillStyle="#111"; ctx.beginPath(); ctx.arc(0,0,b.circleRadius,0,Math.PI*2); ctx.fill(); ctx.restore(); continue; }
+          if(b.label==="carChassis"){ ctx.fillStyle="#0ff"; pathBody(ctx,b); ctx.fill(); ctx.restore(); continue; }
+          ctx.fillStyle = b.isStatic ? "#444" : "#666"; pathBody(ctx,b); ctx.fill(); ctx.restore(); } }
+    }
+    function pathBody(ctx, body){ const v=body.vertices; ctx.beginPath(); ctx.moveTo(v[0].x-body.position.x, v[0].y-body.position.y);
+      for(let i=1;i<v.length;i++) ctx.lineTo(v[i].x-body.position.x, v[i].y-body.position.y); ctx.closePath(); }
+
+    class LevelLoader {
+      constructor(engineRef){ this.engineRef=engineRef; this.currentLevel=1; this.levelBodies=[]; this.finishSensor=null;
+        Events.on(engine,"collisionStart",(e)=>{ if(!this.finishSensor) return; for(const p of e.pairs){
+          if(p.bodyA===this.finishSensor||p.bodyB===this.finishSensor){ if(typeof this.engineRef.onWin==="function"){
+              const timeMs=Math.max(0, performance.now() - (this.engineRef.levelStart||performance.now()));
+              this.engineRef.onWin({ level:this.currentLevel, timeMs, flips:this.engineRef.flipCount||0 });
+            } break; } } }); }
+      restartCurrent(){ this.load(this.currentLevel); }
+      load(i=1){ const max=LEVELS.length; i=Math.max(1,Math.min(max,i)); this.currentLevel=i;
+        for(const b of this.levelBodies){ try{ Composite.remove(world,b,true);}catch{} } this.levelBodies=[]; this.finishSensor=null;
+        const cfg=LEVELS[i-1]; if(this.engineRef.car){ const sx=cfg.startX, sy=cfg.startY;
+          Body.setPosition(this.engineRef.car.chassis,{x:sx,y:sy}); Body.setAngle(this.engineRef.car.chassis,0);
+          Body.setVelocity(this.engineRef.car.chassis,{x:0,y:0}); Body.setAngularVelocity(this.engineRef.car.chassis,0);
+          Body.setPosition(this.engineRef.car.wheelFront,{x:sx+45,y:sy+20}); Body.setPosition(this.engineRef.car.wheelBack,{x:sx-45,y:sy+20});
+          Body.setVelocity(this.engineRef.car.wheelFront,{x:0,y:0}); Body.setVelocity(this.engineRef.car.wheelBack,{x:0,y:0});
+          Body.setAngularVelocity(this.engineRef.car.wheelFront,0); Body.setAngularVelocity(this.engineRef.car.wheelBack,0); }
+        const made=[]; for(const piece of cfg.pieces){ if(piece.kind==="flat"){
+            made.push(Bodies.rectangle(piece.x,piece.y,piece.w,piece.h,{isStatic:true,label:"flat"}));
+          } else if(piece.kind==="ramp"){ made.push(Bodies.rectangle(piece.x,piece.y,piece.w,piece.h,{isStatic:true,angle:piece.angle,label:"ramp"})); } }
+        this.finishSensor=Bodies.rectangle(cfg.finishX,440,12,200,{isStatic:true,isSensor:true,label:"finish"}); made.push(this.finishSensor);
+        for(const b of made) Composite.add(world,b); this.levelBodies=made; this.engineRef.beginLevel(i); this.engineRef.resumeGame();
+        this.engineRef.cameraX=this.engineRef.car.chassis.position.x - this.engineRef.width/2;
+        const cv=document.getElementById("game-canvas"); if(cv) cv.focus(); document.getElementById("hud-level").textContent=String(i); }
+    }
+
+    class UI {
+      constructor(engine, levels, ach){ this.engine=engine; this.levels=levels; this.ach=ach;
+        this.el = { mainMenu:el("main-menu"), pauseMenu:el("pause-menu"), levelSelect:el("level-select-menu"), achievements:el("achievements-menu"),
+          loading:el("loading-screen"), levelGrid:el("level-grid"), achList:el("achievements-list"), hud:el("hud"),
+          hudTime:el("hud-time"), hudFlips:el("hud-flips"), hudBest:el("hud-best"),
+          play:el("play-btn"), levelSelectBtn:el("level-select-btn"), achievementsBtn:el("achievements-btn"),
+          resume:el("resume-btn"), restart:el("restart-btn"), quit:el("quit-btn"), backMain:el("back-to-main"), backFromAch:el("back-from-achievements") };
+        this._bindButtons(); this._bindKeys(); this._buildLevelGrid(); this._wireEngineCallbacks(); }
+      _wireEngineCallbacks(){ const tick=()=>{ if(!this.engine.paused && !this.el.hud.classList.contains("hidden")){
+            const t=Math.max(0, performance.now() - (this.engine.levelStart||performance.now()));
+            this.el.hudTime.textContent=(t/1000).toFixed(1)+"s"; this.el.hudFlips.textContent=String(this.engine.flipCount||0); }
+          requestAnimationFrame(tick); }; tick();
+        const prev=this.engine.onWin; this.engine.onWin=(details)=>{ if(typeof prev==="function") prev(details); this.ach.onWin(details);
+          this.el.hudBest.textContent=this.ach.bestFor(details.level); const next=Math.min(100,this.levels.currentLevel+1);
+          setTimeout(()=>this.levels.load(next),800); };
+        this.engine.onFlip=()=>this.ach.onFlip(); }
+      _bindButtons(){ const E=this.el;
+        E.play.addEventListener("click", ()=>{ this.hideAllMenus(); E.hud.classList.remove("hidden");
+          const unlocked=this.ach.getUnlocked(); this.levels.load(Math.max(1,Math.min(100,unlocked)));
+          el("game-canvas").focus(); this.el.hudBest.textContent=this.ach.bestFor(this.levels.currentLevel); });
+        E.levelSelectBtn.addEventListener("click", ()=>{ this._paintLevelLocks(); this.show(E.levelSelect); });
+        E.achievementsBtn.addEventListener("click", ()=>{ this._renderAchievements(); this.show(E.achievements); });
+        E.resume.addEventListener("click", ()=>this.resume());
+        E.restart.addEventListener("click", ()=>{ this.levels.restartCurrent(); el("game-canvas").focus(); });
+        E.quit.addEventListener("click", ()=>{ this.engine.pauseGame(); this.show(E.mainMenu); E.hud.classList.add("hidden"); });
+        E.backMain.addEventListener("click", ()=>this.show(E.mainMenu));
+        E.backFromAch.addEventListener("click", ()=>this.show(E.mainMenu)); }
+      _bindKeys(){ window.addEventListener("keydown", e=>{ if(e.key==="Escape"){ this.isPaused()?this.resume():this.pause(); } }); }
+      _buildLevelGrid(){ const g=this.el.levelGrid; g.innerHTML=""; for(let i=1;i<=100;i++){ const b=document.createElement("button");
+          b.textContent=i; b.dataset.level=i; b.addEventListener("click", ()=>{ const lvl=Number(b.dataset.level); const unlocked=this.ach.getUnlocked();
+            if(lvl<=unlocked){ this.hideAllMenus(); this.el.hud.classList.remove("hidden"); this.levels.load(lvl); el("game-canvas").focus();
+              this.el.hudBest.textContent=this.ach.bestFor(lvl); } }); g.appendChild(b); } this._paintLevelLocks(); }
+      _paintLevelLocks(){ const unlocked=this.ach.getUnlocked(); this.el.levelGrid.querySelectorAll("button").forEach(btn=>{
+          const lvl=Number(btn.dataset.level); const open=lvl<=unlocked; btn.disabled=!open; btn.style.opacity=open?"1":"0.4"; }); }
+      _renderAchievements(){ const list=this.el.achList; list.innerHTML=""; this.ach.getList().forEach(t=>{ const li=document.createElement("li"); li.textContent=t; list.appendChild(li); }); }
+      isPaused(){ return this.el.pauseMenu && !this.el.pauseMenu.classList.contains("hidden"); }
+      pause(){ this.engine.pauseGame(); this.show(this.el.pauseMenu); }
+      resume(){ this.engine.resumeGame(); this.hide(this.el.pauseMenu); }
+      show(n){ this.hideAllMenus(); n.classList.remove("hidden"); }
+      hide(n){ n.classList.add("hidden"); }
+      hideAllMenus(){ [this.el.mainMenu,this.el.pauseMenu,this.el.levelSelect,this.el.achievements].forEach(n=>n && n.classList.add("hidden")); }
+    }
+    function el(id){ return document.getElementById(id); }
+
+    window.addEventListener("load", ()=> {
+      const canvas = document.getElementById("game-canvas");
+      const engineInst = new GameEngine(canvas);
+      const levels = new LevelLoader(engineInst);
+      const ach = new Achievements();
+      new UI(engineInst, levels, ach);
+      setTimeout(()=>canvas.focus(), 60);
+      document.getElementById("loading-screen").classList.add("hidden");
+      document.getElementById("main-menu").classList.remove("hidden");
+    });
+  })();
+  </script>
+</body>
+</html>
